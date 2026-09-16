@@ -46,7 +46,7 @@ create index if not exists idx_actions_run on actions (run_id, seq);
 create table if not exists evidence (
     id          bigserial primary key,
     run_id      bigint not null references runs(id),
-    kind        text not null,          -- screenshot | console | network | trace | video
+    kind        text not null,          -- screenshot | console | network | trace | video | usage
     path        text,                   -- file path on disk
     detail      jsonb,                  -- e.g. the failing network entry
     ts          timestamptz not null default now()

@@ -18,6 +18,8 @@ from typing import Any, Optional
 
 from playwright.sync_api import sync_playwright, Page, ConsoleMessage, Response
 
+from .signature import BodyStore, MAX_BODY_BYTES, RunSignature, is_textual
+
 
 @dataclass
 class RecordedAction:
@@ -41,6 +43,10 @@ class BrowserAgent:
         self.network_log: list[dict] = []
         self.actions: list[RecordedAction] = []
         self._shot_seq = 0
+        # Every textual response is cached by content hash, so a run can be
+        # retraced payload-by-payload afterwards and two runs can be diffed for
+        # real rather than by status code alone.
+        self.bodies = BodyStore(os.path.join(run_dir, "bodies"))
 
     # ── lifecycle ───────────────────────────────────────────────────────
     def __enter__(self) -> "BrowserAgent":
@@ -59,6 +65,7 @@ class BrowserAgent:
             self._context.tracing.stop(path=trace_path)
         except Exception:
             pass
+        self.bodies.write_manifest()
         for closer in (self._context, self._browser):
             try:
                 if closer:
@@ -74,16 +81,38 @@ class BrowserAgent:
 
     def _on_response(self, resp: Response) -> None:
         try:
-            self.network_log.append(
-                {
-                    "url": resp.url,
-                    "status": resp.status,
-                    "ok": resp.ok,
-                    "method": resp.request.method,
-                }
-            )
+            entry = {
+                "url": resp.url,
+                "status": resp.status,
+                "ok": resp.ok,
+                "method": resp.request.method,
+            }
         except Exception:
+            return
+
+        # Cache the payload. This is what lets a run be retraced afterwards and
+        # lets two runs be compared on content rather than status: the bugs that
+        # matter to a merge gate (wrong total, missing row) return 200 on both
+        # sides and differ only in the body.
+        try:
+            content_type = (resp.header_value("content-type") or "")
+            entry["content_type"] = content_type.split(";")[0].strip()
+            if is_textual(content_type):
+                body = resp.body()
+                entry["bytes"] = len(body)
+                if len(body) <= MAX_BODY_BYTES:
+                    entry["body_sha256"] = self.bodies.put(
+                        body, url=resp.url, content_type=entry["content_type"]
+                    )
+                else:
+                    entry["body_truncated"] = True
+        except Exception:
+            # Bodies are unavailable for redirects, aborted requests, and
+            # responses the browser has already discarded. Never fail a run for
+            # missing evidence - the status line is still recorded above.
             pass
+
+        self.network_log.append(entry)
 
     # ── helpers ─────────────────────────────────────────────────────────
     def _abs(self, url: str) -> str:
@@ -194,6 +223,23 @@ class BrowserAgent:
             return {"ok": True, "path": path, "note": note}
         except Exception as e:
             return {"ok": False, "error": str(e)}
+
+    # ── signature ───────────────────────────────────────────────────────
+    def signature(self) -> RunSignature:
+        """Fingerprint this execution. Called after the driving actions have
+        run, while the page is still open, so the final DOM is included."""
+        dom_text, final_url = "", ""
+        try:
+            final_url = self.page.url
+            dom_text = self.page.inner_text("body")
+        except Exception:
+            pass
+        return RunSignature.build(
+            network_log=self.network_log,
+            console_log=self.console_log,
+            final_url=final_url,
+            dom_text=dom_text,
+        )
 
     # dispatch a tool by name (used by the reasoning loop)
     def dispatch(self, tool: str, args: dict) -> dict:

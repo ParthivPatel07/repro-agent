@@ -1,4 +1,4 @@
-anthropic>=0.69
+anthropic>=0.121   # output_config/effort + server-side fallbacks
 playwright>=1.48
 fastapi>=0.115
 uvicorn[standard]>=0.32

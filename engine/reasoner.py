@@ -5,7 +5,8 @@ the SDK tool runner) so the harness can execute each browser action itself,
 record it and its evidence, and stop the moment the model reports the bug
 reproduced.
 
-Model: Claude Opus 4.8 with adaptive thinking. The model only ever emits
+The model call itself goes through engine.claude.ClaudeClient — model, effort,
+thinking and error handling live there, not here. The model only ever emits
 structured tool calls; the deterministic BrowserAgent performs them.
 """
 from __future__ import annotations
@@ -14,9 +15,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-import anthropic
-
 from .browser_agent import BrowserAgent
+from .claude import ClaudeClient
 from .tools import BROWSER_TOOLS
 
 SYSTEM_PROMPT = """\
@@ -53,8 +53,7 @@ class ReasonResult:
 
 
 def reproduce(
-    client: anthropic.Anthropic,
-    model: str,
+    claude: ClaudeClient,
     agent: BrowserAgent,
     bug_title: str,
     bug_description: str,
@@ -73,22 +72,32 @@ def reproduce(
 
     steps = 0
     for _ in range(max_steps):
-        response = client.messages.create(
-            model=model,
-            max_tokens=8000,
-            thinking={"type": "adaptive"},
+        response = claude.complete(
             system=SYSTEM_PROMPT,
-            tools=BROWSER_TOOLS,
             messages=messages,
+            tools=BROWSER_TOOLS,
         )
         messages.append({"role": "assistant", "content": response.content})
 
         tool_uses = [b for b in response.content if b.type == "tool_use"]
         if not tool_uses:
-            # model produced only text/thinking with no action; nudge or stop
+            # The model produced only text/thinking and took no action.
             if response.stop_reason == "end_turn":
                 return ReasonResult(False, "Model ended without reporting a result.",
                                     steps, "end_turn")
+            # Otherwise (typically max_tokens: it spent the whole budget
+            # thinking) we must nudge with a USER turn. Looping straight back
+            # would leave an assistant message last, which is a prefill - and
+            # prefill is rejected with a 400 on every current model.
+            messages.append({
+                "role": "user",
+                "content": (
+                    f"That turn ended early (stop_reason: {response.stop_reason}) "
+                    "without a tool call. Take the next concrete action now: call "
+                    "a browser tool, or call report_reproduced if you already have "
+                    "the evidence."
+                ),
+            })
             continue
 
         tool_results = []
@@ -111,6 +120,7 @@ def reproduce(
                     "content": json.dumps(result)[:6000],
                     "is_error": not result.get("ok", True),
                 }
+                
             )
         messages.append({"role": "user", "content": tool_results})
 

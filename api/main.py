@@ -11,6 +11,7 @@ from __future__ import annotations
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+from engine.claude import ClaudeClient, ClaudeError
 from engine.config import Config
 from engine.pipeline import run_pipeline
 
@@ -34,6 +35,8 @@ class ReproResponse(BaseModel):
     failing_entry: dict | None
     test_path: str | None
     run_dir: str
+    model: str
+    usage: dict
 
 
 @app.get("/healthz")
@@ -41,13 +44,23 @@ def healthz() -> dict:
     return {"ok": True}
 
 
+@app.get("/model")
+def model_status() -> dict:
+    """Is the Claude backend usable? One cheap API call, no browser, no DB."""
+    cfg = Config.load()
+    try:
+        info = ClaudeClient.from_config(cfg).preflight()
+    except ClaudeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    return {"ok": True, "model": info, "effort": cfg.effort,
+            "thinking": "adaptive" if cfg.thinking else "off"}
+
+
 @app.post("/reproduce", response_model=ReproResponse)
 def reproduce_endpoint(req: BugRequest) -> ReproResponse:
     """Synchronous path operation: FastAPI runs it in a worker thread, so the
     blocking Playwright + model loop does not stall the event loop."""
     cfg = Config.load()
-    if not cfg.anthropic_api_key:
-        raise HTTPException(status_code=503, detail="ANTHROPIC_API_KEY not configured")
     try:
         result = run_pipeline(
             cfg=cfg,
@@ -56,6 +69,10 @@ def reproduce_endpoint(req: BugRequest) -> ReproResponse:
             bug_description=req.description,
             headless=req.headless,
         )
+    except ClaudeError as e:
+        # Credentials, model access, rate limits, refusals: the caller can act
+        # on these, and they are not our fault — 503, not 500.
+        raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=str(e))
     return ReproResponse(
@@ -68,4 +85,6 @@ def reproduce_endpoint(req: BugRequest) -> ReproResponse:
         failing_entry=result.failing_entry,
         test_path=result.test_path,
         run_dir=result.run_dir,
+        model=result.model,
+        usage=result.usage,
     )

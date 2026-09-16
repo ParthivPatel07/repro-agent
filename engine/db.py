@@ -48,9 +48,13 @@ def finish_run(
                   attempts = %s, summary = %s, error = %s where id = %s""",
         (status, reproduced, attempts, summary, error, run_id),
     )
-    conn.execute("update bugs set status = %s where id = ("
-                 "select bug_id from runs where id = %s)",
-                 ("reproduced" if reproduced else "not_reproduced", run_id))
+    # reproduced is None when the run errored out. That is not evidence the bug
+    # does not exist, so the bug keeps its current status rather than being
+    # recorded as not_reproduced.
+    if reproduced is not None:
+        conn.execute("update bugs set status = %s where id = ("
+                     "select bug_id from runs where id = %s)",
+                     ("reproduced" if reproduced else "not_reproduced", run_id))
 
 
 def record_action(
